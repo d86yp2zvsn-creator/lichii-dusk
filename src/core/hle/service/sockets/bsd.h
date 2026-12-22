@@ -167,6 +167,7 @@ private:
     void SocketExempt(HLERequestContext& ctx);
     void Select(HLERequestContext& ctx);
     void Poll(HLERequestContext& ctx);
+    void Sysctl(HLERequestContext& ctx);
     void Accept(HLERequestContext& ctx);
     void Bind(HLERequestContext& ctx);
     void Connect(HLERequestContext& ctx);

@@ -84,6 +84,9 @@ void PerfStats::EndSystemFrame() {
         frame_time_history.Push(
             frame_end, std::chrono::duration<float, std::milli>(previous_frame_length).count());
     }
+    if (dusk_frame_ms_enabled && dusk_frame_ms.size() < 8192) {
+        dusk_frame_ms.push_back(std::chrono::duration<float, std::milli>(previous_frame_length).count());
+    }
     previous_frame_end = frame_end;
 }
 
@@ -145,6 +148,15 @@ void PerfStats::SetFrameTimeHistoryEnabled(bool enabled) {
         frame_time_history.Clear();
     }
     frame_time_history_enabled = enabled;
+}
+
+std::vector<float> PerfStats::TakeDuskFrameTimes() {
+    std::scoped_lock lock{object_mutex};
+    dusk_frame_ms_enabled = true;
+    std::vector<float> out;
+    out.swap(dusk_frame_ms);
+    dusk_frame_ms.reserve(1024);
+    return out;
 }
 
 std::vector<FrameTimeHistory::Entry> PerfStats::GetRecentFrameTimes(Clock::duration window) const {

@@ -92,6 +92,10 @@ public:
     /// Present intervals that ended within `window` of the newest one, oldest first.
     std::vector<FrameTimeHistory::Entry> GetRecentFrameTimes(Clock::duration window) const;
 
+    /// Dusk fps log (DUSK_FPS_LOG=1, T21): every present interval in ms since the last call (at most 8192 kept;
+    /// apart from the overlay's history, so the overlay cannot clear it). The first call switches the recording on.
+    std::vector<float> TakeDuskFrameTimes();
+
 private:
     mutable std::mutex object_mutex;
 
@@ -105,6 +109,8 @@ private:
 
     FrameTimeHistory frame_time_history;
     bool frame_time_history_enabled{};
+    std::vector<float> dusk_frame_ms;
+    bool dusk_frame_ms_enabled{};
 
     /// Point when the cumulative counters were reset
     Clock::time_point reset_point = Clock::now();

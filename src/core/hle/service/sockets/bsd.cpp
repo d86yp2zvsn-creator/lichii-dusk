@@ -22,6 +22,7 @@
 #include <fmt/ranges.h>
 
 #include "common/logging.h"
+#include "common/swap.h"
 #include "common/polyfill_thread.h"
 #include "common/socket_types.h"
 #include "common/zstd_compression.h"
@@ -35,6 +36,8 @@
 #include "core/hle/service/sockets/nextendo_redirect.h"
 #include "core/hle/service/sockets/sockets_translate.h"
 #include "core/internal_network/network.h"
+#include "core/internal_network/network_interface.h"
+#include "core/internal_network/peer_relay.h"
 #include "core/internal_network/socket_proxy.h"
 #include "core/internal_network/sockets.h"
 #include "core/memory.h"
@@ -955,6 +958,189 @@ void BSD_USA::Select(HLERequestContext& ctx) {
     reply(ret, bsd_errno);
 }
 
+namespace {
+
+// EDEN_NX2_BIND_IP: before an unbound socket connects or sends, bind it to the instance address
+// (port 0), so the servers and the other instance on the same PC see this instance at its own
+// address. Descriptors are copies here, so "bound" is asked from the socket itself.
+// A loopback instance address (127.x, several instances on one PC) is used only when the
+// destination stays on this PC (Network::UseInstanceAddressFor: after the online redirect, a
+// virtual peer = its local proxy); a socket that first goes to the internet / LAN stays unbound
+// and takes the host's normal route (a 127.x source cannot reach it). dest = nullopt (a send on
+// a connected socket): bound as before.
+void BindToInstanceIp(Network::SocketBase& socket, const std::optional<Network::SockAddrIn>& dest,
+                      bool stream) {
+    const auto ip = Network::GetInstanceBindIPv4Address();
+    if (!ip) {
+        return;
+    }
+    if (dest && dest->family != Network::Domain::INET) {
+        return; // an IPv6 socket (v4 added them): the instance address is IPv4
+    }
+    const bool use = !dest || Network::UseInstanceAddressFor(*dest);
+    const auto [name, err] = socket.GetSockName();
+    if (err == Network::Errno::SUCCESS && name.portno != 0) {
+        // already bound (by the guest, or earlier here): nothing to change. A socket on a 127.x
+        // instance address that goes to a non-local destination will fail; say so once per kind.
+        static std::atomic_bool warned_stream{false}, warned_dgram{false};
+        auto& warned = stream ? warned_stream : warned_dgram;
+        if (!use && name.ip == *ip && !warned.exchange(true)) {
+            LOG_WARNING(Service,
+                        "EDEN_NX2_BIND_IP: a {} socket bound to the instance address {}:{} sends to "
+                        "the non-local {}:{}; a loopback source cannot reach it (logged once)",
+                        stream ? "TCP" : "UDP", Network::IPv4AddressToString(*ip), name.portno,
+                        Network::IPv4AddressToString(dest->ip), dest->portno);
+        }
+        return;
+    }
+    if (!use) {
+        static std::atomic_bool told_stream{false}, told_dgram{false};
+        auto& told = stream ? told_stream : told_dgram;
+        if (!told.exchange(true)) {
+            LOG_INFO(Service,
+                     "EDEN_NX2_BIND_IP: a {} socket to {}:{} goes out unbound (host route): its "
+                     "destination is not on this PC, the instance address {} only serves local "
+                     "traffic (logged once per socket kind)",
+                     stream ? "TCP" : "UDP", Network::IPv4AddressToString(dest->ip), dest->portno,
+                     Network::IPv4AddressToString(*ip));
+        }
+        return;
+    }
+    socket.Bind(Network::SockAddrIn{.family = Network::Domain::INET, .ip = *ip, .portno = 0});
+}
+
+// The FreeBSD routing-socket messages of sysctl {CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLISTL, 0}, the
+// interface list getifaddrs() reads: one RTM_IFINFO (if_msghdrl + sockaddr_dl) and one
+// RTM_NEWADDR (ifa_msghdrl + netmask, address, broadcast) for the host interface the emulator
+// uses. libwebrtc (the Duskbloods P2P layer) lists the interfaces every 2 s and drops its ICE
+// ports, and so the QUIC connection, on a network that is not listed.
+std::vector<u8> BuildInterfaceList() {
+    u32 ip = 0;
+    u32 mask = 0xFFFFFF00;
+    if (const auto iface = Network::GetSelectedNetworkInterface()) {
+        std::memcpy(&ip, &iface->ip_address, 4);
+        std::memcpy(&mask, &iface->subnet_mask, 4);
+        ip = Common::swap32(ip);  // network order -> host order, so the bytes below read
+        mask = Common::swap32(mask);
+    } else if (const auto host = Network::GetHostIPv4Address()) {
+        ip = (u32{(*host)[0]} << 24) | (u32{(*host)[1]} << 16) | (u32{(*host)[2]} << 8) |
+             (*host)[3];
+    }
+    if (const auto room_ip = Network::GetRoomIPv4Address()) {
+        ip = (u32{(*room_ip)[0]} << 24) | (u32{(*room_ip)[1]} << 16) |
+             (u32{(*room_ip)[2]} << 8) | (*room_ip)[3];
+    }
+    if (const auto own = Network::GetInstanceBindIPv4Address()) {
+        ip = (u32{(*own)[0]} << 24) | (u32{(*own)[1]} << 16) | (u32{(*own)[2]} << 8) | (*own)[3];
+    }
+    // EDEN_NX2_DUSK_PEER_RELAY: the console's virtual address, so the ICE host candidates the
+    // other console gets are relayed (peer_relay.h) and no LAN address is handed out
+    if (const auto own = Network::PeerRelay::SelfAddress()) {
+        ip = (u32{(*own)[0]} << 24) | (u32{(*own)[1]} << 16) | (u32{(*own)[2]} << 8) | (*own)[3];
+    }
+    if (ip == 0) {
+        return {};
+    }
+    constexpr u8 RTM_VERSION = 5, RTM_IFINFO = 0xe, RTM_NEWADDR = 0xc;
+    constexpr u32 RTA_NETMASK = 0x4, RTA_IFP = 0x10, RTA_IFA = 0x20, RTA_BRD = 0x80;
+    constexpr u32 IFF_UP = 0x1, IFF_BROADCAST = 0x2, IFF_RUNNING = 0x40, IFF_MULTICAST = 0x8000;
+    constexpr size_t HEADER = 24, IF_DATA = 152, HDR_LEN = HEADER + IF_DATA;
+    std::vector<u8> out;
+    auto put16 = [&](size_t at, u16 v) { std::memcpy(out.data() + at, &v, 2); };
+    auto put32 = [&](size_t at, u32 v) { std::memcpy(out.data() + at, &v, 4); };
+    auto header = [&](u8 type, u32 addrs, u32 flags, size_t body) {
+        const size_t at = out.size();
+        out.resize(at + HDR_LEN + body);
+        put16(at + 0, static_cast<u16>(HDR_LEN + body));  // msglen
+        out[at + 2] = RTM_VERSION;
+        out[at + 3] = type;
+        put32(at + 4, addrs);
+        put32(at + 8, flags);
+        put16(at + 12, 1);  // interface index
+        put16(at + 16, static_cast<u16>(HDR_LEN));  // header length (sockaddrs follow)
+        put16(at + 18, static_cast<u16>(HEADER));   // if_data offset
+        const size_t d = at + HEADER;               // struct if_data
+        out[d + 0] = 6;                             // ifi_type IFT_ETHER
+        out[d + 2] = 6;                             // ifi_addrlen
+        out[d + 3] = 14;                            // ifi_hdrlen
+        out[d + 4] = 2;                             // ifi_link_state LINK_STATE_UP
+        put16(d + 6, static_cast<u16>(IF_DATA));    // ifi_datalen
+        put32(d + 8, 1500);                         // ifi_mtu
+        return at + HDR_LEN;
+    };
+    // RTM_IFINFO + sockaddr_dl "eth0" (54 bytes, padded to 56)
+    const char name[] = "eth0";
+    size_t p = header(RTM_IFINFO, RTA_IFP, IFF_UP | IFF_BROADCAST | IFF_RUNNING | IFF_MULTICAST, 56);
+    out[p + 0] = 54;  // sdl_len
+    out[p + 1] = 18;  // AF_LINK
+    put16(p + 2, 1);  // sdl_index
+    out[p + 4] = 6;   // sdl_type IFT_ETHER
+    out[p + 5] = 4;   // sdl_nlen
+    out[p + 6] = 6;   // sdl_alen
+    std::memcpy(out.data() + p + 8, name, 4);
+    const u8 mac[6]{0x02, 0x00, static_cast<u8>(ip >> 24), static_cast<u8>(ip >> 16),
+                    static_cast<u8>(ip >> 8), static_cast<u8>(ip)};
+    std::memcpy(out.data() + p + 12, mac, 6);
+    // RTM_NEWADDR + sockaddr_in netmask, address, broadcast
+    p = header(RTM_NEWADDR, RTA_NETMASK | RTA_IFA | RTA_BRD, 0, 48);
+    const u32 values[3]{mask, ip, (ip & mask) | ~mask};
+    for (int i = 0; i < 3; ++i) {
+        const size_t sa = p + 16 * i;
+        out[sa + 0] = 16;  // sin_len
+        out[sa + 1] = 2;   // AF_INET
+        const u32 be = Common::swap32(values[i]);
+        std::memcpy(out.data() + sa + 4, &be, 4);
+    }
+    return out;
+}
+
+} // namespace
+
+// Sysctl: only the interface list (NET_RT_IFLISTL / NET_RT_IFLIST) is answered; anything else
+// gets success with nothing written, as the old zeroed stub did.
+void BSD_USA::Sysctl(HLERequestContext& ctx) {
+    std::vector<u32> mib;
+    if (ctx.CanReadBuffer(0)) {
+        const auto name = ctx.ReadBuffer(0);
+        for (size_t i = 0; i + 4 <= name.size(); i += 4) {
+            u32 v;
+            std::memcpy(&v, name.data() + i, 4);
+            mib.push_back(v);
+        }
+    }
+    const size_t old_size = ctx.CanWriteBuffer() ? ctx.GetWriteBufferSize() : 0;
+    s32 ret = 0;
+    Errno err = Errno::SUCCESS;
+    u32 old_len = 0;
+    if (mib.size() >= 6 && mib[0] == 4 && mib[1] == 17 && (mib[4] == 3 || mib[4] == 5)) {
+        const auto list = BuildInterfaceList();
+        old_len = static_cast<u32>(list.size());
+        if (old_size != 0) {
+            if (old_size < list.size()) {
+                ret = -1;
+                err = Errno::NOMEM;
+            } else {
+                ctx.WriteBuffer(list);
+            }
+        }
+        static std::atomic<int> logged{0};
+        if (logged.fetch_add(1) < 4) {
+            LOG_INFO(Service, "Sysctl interface list: {} bytes (buffer {})", list.size(), old_size);
+        }
+    } else {
+        std::string text;
+        for (const u32 v : mib) {
+            text += fmt::format("{}{}", text.empty() ? "" : ".", v);
+        }
+        LOG_WARNING(Service, "(STUBBED) Sysctl mib={} old_size={}", text, old_size);
+    }
+    IPC::ResponseBuilder rb{ctx, 5};
+    rb.Push(ResultSuccess);
+    rb.Push<s32>(ret);
+    rb.PushEnum(err);
+    rb.Push<u32>(old_len);
+}
+
 void BSD_USA::Poll(HLERequestContext& ctx) {
     IPC::RequestParser rp{ctx};
     const s32 nfds = rp.Pop<s32>();
@@ -1800,7 +1986,13 @@ Errno BSD_USA::BindImpl(s32 fd, std::span<const u8> addr) {
         return Errno::INVAL;
     }
 
-    return Translate(descriptor->socket->Bind(Translate(addr_in)));
+    // EDEN_NX2_BIND_IP: a bind to any IPv4 address (0.0.0.0) goes to the instance address.
+    Network::SockAddrIn host_addr = Translate(addr_in);
+    if (const auto ip = Network::GetInstanceBindIPv4Address();
+        ip && host_addr.family == Network::Domain::INET && host_addr.ip == Network::IPv4Address{}) {
+        host_addr.ip = *ip;
+    }
+    return Translate(descriptor->socket->Bind(host_addr));
 }
 
 Errno BSD_USA::ConnectImpl(s32 fd, std::span<const u8> addr) {
@@ -1824,6 +2016,7 @@ Errno BSD_USA::ConnectImpl(s32 fd, std::span<const u8> addr) {
         }
     }
 
+    BindToInstanceIp(*descriptor->socket, target, descriptor->is_connection_based);
     const Errno result = Translate(descriptor->socket->Connect(target));
 
     if (result == Errno::ISCONN) {
@@ -2198,6 +2391,8 @@ std::pair<s32, Errno> BSD_USA::SendToImpl(s32 fd, u32 flags, std::span<const u8>
         p_addr_in = &addr_in;
     }
 
+    BindToInstanceIp(*descriptor->socket, p_addr_in ? std::optional{addr_in} : std::nullopt,
+                     descriptor->is_connection_based);
     return Translate(descriptor->socket->SendTo(flags, message, p_addr_in));
 }
 
@@ -2530,6 +2725,7 @@ std::optional<std::pair<s32, Errno>> BSD_USA::SendMMsgImpl(HLERequestContext& ct
                     return Translate(descriptor->socket->Send(rest, FLAG_MSG_DONTWAIT));
                 }
                 const Network::SockAddrIn addr_in = Translate(GetValue<SockAddrIn>(fields->name));
+                BindToInstanceIp(*descriptor->socket, addr_in, descriptor->is_connection_based);
                 return Translate(descriptor->socket->SendTo(FLAG_MSG_DONTWAIT, rest, &addr_in));
             }();
             if (ret < 0) {
@@ -2929,7 +3125,7 @@ BSD_USA::BSD_USA(Core::System& system_, const char* name, bool is_user_,
         {4, &BSD_USA::StubReplyZeroed, "Open"},
         {5, &BSD_USA::Select, "Select"},
         {6, &BSD_USA::Poll, "Poll"},
-        {7, &BSD_USA::StubReplyZeroed, "Sysctl"},
+        {7, &BSD_USA::Sysctl, "Sysctl"},
         {8, &BSD_USA::Recv, "Recv"},
         {9, &BSD_USA::RecvFrom, "RecvFrom"},
         {10, &BSD_USA::Send, "Send"},

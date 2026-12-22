@@ -1182,11 +1182,15 @@ add_library(core STATIC
     internal_network/emu_net_state.cpp
     internal_network/emu_net_state.h
     internal_network/local_redirect.cpp
+    internal_network/console_preface.h
+    internal_network/instance_address.h
     internal_network/local_redirect.h
     internal_network/network.cpp
     internal_network/network.h
     internal_network/network_interface.cpp
     internal_network/network_interface.h
+    internal_network/peer_relay.cpp
+    internal_network/peer_relay.h
     internal_network/socket_proxy.cpp
     internal_network/socket_proxy.h
     internal_network/sockets.h
@@ -1328,11 +1332,19 @@ if (HAS_HYPERVISOR)
     target_link_libraries(core PRIVATE "${HYPERVISOR_FRAMEWORK}")
 endif()
 
+# Dusk host THIN CLIENT (SERVER_SPLIT_DESIGN.md 2.1, phase 2): ON = the Host hooks only forward to
+# the server (dusk-hostd over NetShare's link) and hand its replies; the Host (dusk_host.cpp, rules,
+# features) is not part of this v4 tree at all; ON adds dusk_client.cpp. Needs
+# NetShare (GNS). OFF (default) = plain v4 (no Dusk hooks).
+option(DUSK_THIN_CLIENT "Dusk host: thin client only (no rules / tables / features; needs NetShare)" OFF)
+option(DUSK_LIGHT "Dusk host: thin client without diagnostics or Dusk info lines (T21 light)" OFF)
+
 if (ARCHITECTURE_x86_64 OR ARCHITECTURE_arm64 OR ARCHITECTURE_riscv64 OR ARCHITECTURE_loongarch64)
     target_sources(core PRIVATE
         arm/dynarmic/arm_dynarmic.h
         arm/dynarmic/arm_dynarmic_64.cpp
         arm/dynarmic/arm_dynarmic_64.h
+        arm/dynarmic/dusk_host.h
         arm/dynarmic/arm_dynarmic_32.cpp
         arm/dynarmic/arm_dynarmic_32.h
         arm/dynarmic/dynarmic_cp15.cpp
@@ -1346,6 +1358,105 @@ if (ARCHITECTURE_x86_64 OR ARCHITECTURE_arm64 OR ARCHITECTURE_riscv64 OR ARCHITE
         hle/service/jit/jit.cpp
         hle/service/jit/jit.h)
     target_link_libraries(core PRIVATE dynarmic::dynarmic)
+
+    # Dusk host THIN CLIENT (option above): the client files instead of dusk_host.cpp
+    if (DUSK_THIN_CLIENT)
+        target_sources(core PRIVATE
+            arm/dynarmic/dusk_client.cpp
+            arm/dynarmic/dusk_client.h
+            arm/dynarmic/dusk_loadwatch.h
+            arm/dynarmic/dusk_pcprobe.h
+            arm/dynarmic/dusk_trespwatch.h
+            arm/dynarmic/dusk_views.h)
+        target_compile_definitions(core PRIVATE DUSK_THIN_CLIENT=1)
+        # proximity voice (PROTOTYPE, not retail; off unless EDEN_NX2_DUSK_VOICE=1 at run time)
+        option(DUSK_VOICE "Dusk thin client: proximity voice prototype (mic / voice output via cubeb)" ON)
+        if (DUSK_VOICE AND ENABLE_CUBEB AND TARGET cubeb::cubeb)
+            target_sources(core PRIVATE
+                arm/dynarmic/dusk_voice.h
+                arm/dynarmic/dusk_voice_mix.h
+                arm/dynarmic/dusk_voice_settings.h
+                arm/dynarmic/dusk_voice_engine.cpp
+                arm/dynarmic/dusk_voice_engine.h
+                arm/dynarmic/dusk_voice_head.h)
+            target_compile_definitions(core PRIVATE DUSK_VOICE=1)
+            target_link_libraries(core PRIVATE cubeb::cubeb Opus::opus)
+            message(STATUS "Dusk thin client: proximity voice prototype ON (run time: EDEN_NX2_DUSK_VOICE=1)")
+        endif()
+        message(STATUS "Dusk host: THIN CLIENT build (dusk_host.cpp and the feature headers are not compiled)")
+        # T21 LIGHT: the diagnostics (echo / HP / position / cost / load / member / chr / forge watches, pc
+        # probe) and every Dusk info line of dusk_client.cpp compiled out; the 0x03 callback hook is not set.
+        if (DUSK_LIGHT)
+            target_compile_definitions(core PRIVATE DUSK_LIGHT=1)
+            message(STATUS "Dusk host: LIGHT thin client (diagnostics and Dusk info lines compiled out)")
+        endif()
+    endif()
+
+    # Dusk host NetShare (BETA_SERVER_PLAN.md step 2b): EDEN_NX2_DUSK_SHARE=net://<host>:<port>/<room>
+    # makes the Host use a dusk-relay server instead of a folder. Needs a PREBUILT static
+    # GameNetworkingSockets + protobuf + libsodium (/MD), e.g. the gns_spike install: pass
+    # -DDUSK_GNS_PREFIX=<folder with gns/, protobuf/, libsodium/>, or put them on CMAKE_PREFIX_PATH.
+    # Option OFF or nothing found: net_share.cpp is not built and a net:// value logs
+    # "not built with NetShare" (every share access then fails); folder shares are unchanged.
+    option(DUSK_NETSHARE "Dusk host: build the NetShare client (net:// shares; needs GameNetworkingSockets)" ON)
+    set(DUSK_GNS_PREFIX "" CACHE PATH "Dusk host NetShare: install prefix holding gns/, protobuf/ and libsodium/")
+    if (DUSK_NETSHARE)
+        # our Findsodium: GNS's own fails under clang-cl (its arch check)
+        list(PREPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/../../CMakeModules/netshare")
+        if (DUSK_GNS_PREFIX)
+            list(PREPEND CMAKE_PREFIX_PATH "${DUSK_GNS_PREFIX}/protobuf" "${DUSK_GNS_PREFIX}/gns")
+            set(sodium_DIR "${DUSK_GNS_PREFIX}/libsodium")
+            # named outright (the emulator's library lookup does not find libsodium.lib by itself)
+            if (EXISTS "${DUSK_GNS_PREFIX}/libsodium/lib/libsodium.lib")
+                set(sodium_INCLUDE_DIR "${DUSK_GNS_PREFIX}/libsodium/include")
+                set(sodium_LIBRARY_RELEASE "${DUSK_GNS_PREFIX}/libsodium/lib/libsodium.lib")
+            endif()
+        endif()
+        set(Protobuf_USE_STATIC_LIBS ON)
+        find_package(Protobuf CONFIG QUIET)
+        if (NOT Protobuf_FOUND)
+            find_package(Protobuf QUIET)
+        endif()
+        if (Protobuf_FOUND)
+            find_package(GameNetworkingSockets CONFIG QUIET)
+        endif()
+        if (TARGET GameNetworkingSockets::static)
+            # core is linked into the executables from other folders: the imported targets GNS
+            # links to must be visible there too
+            foreach(dusk_t protobuf::libprotobuf sodium)
+                if (TARGET ${dusk_t})
+                    get_target_property(dusk_alias ${dusk_t} ALIASED_TARGET)
+                    get_target_property(dusk_global ${dusk_t} IMPORTED_GLOBAL)
+                    if (NOT dusk_alias AND NOT dusk_global)
+                        set_target_properties(${dusk_t} PROPERTIES IMPORTED_GLOBAL TRUE)
+                    endif()
+                endif()
+            endforeach()
+            target_sources(core PRIVATE
+                arm/dynarmic/dusk_direct.h
+                arm/dynarmic/dusk_peer.h
+                arm/dynarmic/dusk_room.h
+                arm/dynarmic/dusk_wire.h
+                arm/dynarmic/net_share.cpp
+                arm/dynarmic/net_share.h
+                arm/dynarmic/peer_tunnel.cpp
+                arm/dynarmic/peer_tunnel.h)
+            target_compile_definitions(core PRIVATE DUSK_NETSHARE=1)
+            target_link_libraries(core PRIVATE GameNetworkingSockets::static)
+            message(STATUS "Dusk host NetShare: ON (GameNetworkingSockets from ${GameNetworkingSockets_DIR})")
+        else()
+            message(STATUS "Dusk host NetShare: OFF, GameNetworkingSockets not found (set DUSK_GNS_PREFIX); "
+                           "a net:// share logs \"not built with NetShare\"")
+            if (DUSK_THIN_CLIENT)
+                message(FATAL_ERROR "DUSK_THIN_CLIENT needs NetShare: GameNetworkingSockets not found (DUSK_GNS_PREFIX)")
+            endif()
+        endif()
+    else()
+        message(STATUS "Dusk host NetShare: OFF (DUSK_NETSHARE=OFF)")
+        if (DUSK_THIN_CLIENT)
+            message(FATAL_ERROR "DUSK_THIN_CLIENT needs DUSK_NETSHARE=ON")
+        endif()
+    endif()
 endif()
 
 if (TARGET OpenSSL::SSL)

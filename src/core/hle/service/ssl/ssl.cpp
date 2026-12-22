@@ -420,14 +420,16 @@ private:
         R_SUCCEED();
     }
 
-    // Replies with two words, the ALPN state and the size written to the buffer. It used to reply
-    // with one and copy the caller's (output) buffer over the protocols SetNextAlpnProto stored.
-    // No TLS negotiation happens here, so report that nothing was negotiated.
+    // Replies with two words, the ALPN state (libnx SslAlpnProtoState: 0 no support, 1
+    // negotiated) and the size written to the buffer: the protocol the server selected, if any.
     Result GetNextAlpnProto(OutBuffer<BufferAttr_HipcMapAlias> data, Out<u32> out_state,
                             Out<u32> out_size) {
-        LOG_DEBUG(Service_SSL, "GetNextAlpnProto called, buffer size={}", data.size());
-        *out_state = 0;
-        *out_size = 0;
+        const std::vector<u8> selected = backend ? backend->GetAlpnSelected() : std::vector<u8>{};
+        const size_t size = (std::min)(selected.size(), data.size());
+        std::copy_n(selected.begin(), size, data.begin());
+        *out_state = selected.empty() ? 0 : 1;
+        *out_size = static_cast<u32>(size);
+        LOG_DEBUG(Service_SSL, "GetNextAlpnProto: {} bytes selected", size);
         R_SUCCEED();
     }
 

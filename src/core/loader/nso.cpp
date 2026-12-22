@@ -23,6 +23,9 @@
 #include "common/settings.h"
 #include "common/swap.h"
 #include "core/core.h"
+#ifdef DUSK_THIN_CLIENT
+#include "core/arm/dynarmic/dusk_host.h"
+#endif
 #include "core/arm/dynarmic/window_trace.h"
 #include "core/file_sys/patch_manager.h"
 #include "core/hle/kernel/code_set.h"
@@ -522,6 +525,11 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::
                      matching_sdk, matching_sdk ? load_base : 0, session ? session->id : 0);
         }
     }
+#ifdef DUSK_THIN_CLIENT
+    Core::DuskHost::OnModuleLoaded(&process, process.GetProgramId(), name,
+                                   Common::HexToString(std::span{nso_header.build_id}.first(20)),
+                                   load_base);
+#endif
     LOG_INFO(Loader, "Module {} loaded at {:#x} (size {:#x})", nso_file.GetName(), load_base, image_size);
     process.LoadModule(system.Kernel(), std::move(codeset), load_base);
     if (name == "main" && process.GetProgramId() == Settings::MarioKartWorldProgramId) {

@@ -6,7 +6,10 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <limits>
 #include <string>
 #include <utility>
@@ -38,9 +41,12 @@
 #include "common/logging.h"
 #include "common/settings.h"
 #include "common/string_util.h"
+#include "core/internal_network/console_preface.h"
+#include "core/internal_network/instance_address.h"
 #include "core/internal_network/local_redirect.h"
 #include "core/internal_network/network.h"
 #include "core/internal_network/network_interface.h"
+#include "core/internal_network/peer_relay.h"
 #include "core/internal_network/sockets.h"
 #include "network/network.h"
 
@@ -765,8 +771,80 @@ PollEvents TranslatePollRevents(short revents) {
 
 } // Anonymous namespace
 
+
+namespace {
+// EDEN_NX2_DUSK_PEER_RELAY (peer_relay.h) works on IPv4 addresses. An IPv4 socket's address is
+// taken as it is; an IPv6 socket's only when it is IPv4-mapped (::ffff:a.b.c.d). Map(addr, fn)
+// runs fn on that IPv4 form and writes a changed address back in the same family.
+constexpr std::array<u8, 12> PeerV4Mapped{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+
+std::optional<SockAddrIn> PeerV4(const SockAddrIn& addr) {
+    if (addr.family == Domain::INET) {
+        return addr;
+    }
+    if (addr.family == Domain::INET6 &&
+        std::equal(PeerV4Mapped.begin(), PeerV4Mapped.end(), addr.ip6.begin())) {
+        SockAddrIn v4{};
+        v4.family = Domain::INET;
+        v4.ip = IPv4Address{addr.ip6[12], addr.ip6[13], addr.ip6[14], addr.ip6[15]};
+        v4.portno = addr.portno;
+        return v4;
+    }
+    return std::nullopt;
+}
+
+void PeerWriteBack(SockAddrIn& addr, const SockAddrIn& v4) {
+    if (addr.family == Domain::INET) {
+        addr.ip = v4.ip;
+    } else {
+        std::copy(v4.ip.begin(), v4.ip.end(), addr.ip6.begin() + 12);
+    }
+    addr.portno = v4.portno;
+}
+
+bool PeerIsVirtual(const SockAddrIn& addr) {
+    const auto v4 = PeerV4(addr);
+    return v4 && PeerRelay::IsVirtual(v4->ip);
+}
+
+/// A peer in the virtual network -> its local proxy. False: not linked (yet).
+bool PeerMapOutgoing(SockAddrIn& addr) {
+    auto v4 = PeerV4(addr);
+    if (!v4 || !PeerRelay::MapOutgoing(*v4)) {
+        return false;
+    }
+    PeerWriteBack(addr, *v4);
+    return true;
+}
+
+/// 127.0.0.1:3478 / 3479 -> the peer tunnel's STUN answerer (E829), when it runs.
+bool PeerMapStun(SockAddrIn& addr) {
+    auto v4 = PeerV4(addr);
+    if (!v4 || v4->ip != IPv4Address{127, 0, 0, 1} || (v4->portno != 3478 && v4->portno != 3479) ||
+        !PeerRelay::MapStun(*v4)) {
+        return false;
+    }
+    PeerWriteBack(addr, *v4);
+    return true;
+}
+
+/// A peer's proxy -> the peer.
+void PeerMapIncoming(SockAddrIn& addr) {
+    auto v4 = PeerV4(addr);
+    if (!v4) {
+        return;
+    }
+    const SockAddrIn before = *v4;
+    PeerRelay::MapIncoming(*v4);
+    if (v4->ip != before.ip || v4->portno != before.portno) {
+        PeerWriteBack(addr, *v4);
+    }
+}
+} // Anonymous namespace
+
 NetworkInstance::NetworkInstance() {
     Initialize();
+    PeerRelay::Start(); // EDEN_NX2_DUSK_PEER_RELAY (off: nothing)
 }
 
 NetworkInstance::~NetworkInstance() {
@@ -815,6 +893,42 @@ std::optional<IPv4Address> GetRoomIPv4Address() {
         }
     }
     return std::nullopt;
+}
+
+std::optional<IPv4Address> GetInstanceBindIPv4Address() {
+    static const std::optional<IPv4Address> ip = []() -> std::optional<IPv4Address> {
+        const char* value = std::getenv("EDEN_NX2_BIND_IP");
+        if (value == nullptr || *value == 0) {
+            return std::nullopt;
+        }
+        unsigned a = 0, b = 0, c = 0, d = 0;
+        char extra = 0;
+        if (std::sscanf(value, "%u.%u.%u.%u%c", &a, &b, &c, &d, &extra) != 4 || a > 255 ||
+            b > 255 || c > 255 || d > 255) {
+            LOG_ERROR(Network, "EDEN_NX2_BIND_IP='{}' is not an IPv4 address; ignored", value);
+            return std::nullopt;
+        }
+        LOG_WARNING(Network, "Instance bind address (EDEN_NX2_BIND_IP): {}", value);
+        return IPv4Address{static_cast<u8>(a), static_cast<u8>(b), static_cast<u8>(c),
+                           static_cast<u8>(d)};
+    }();
+    return ip;
+}
+
+bool UseInstanceAddressFor(const SockAddrIn& guest_dest) {
+    const auto own = GetInstanceBindIPv4Address();
+    if (!own) {
+        return false;
+    }
+    if (PeerIsVirtual(guest_dest)) {
+        return true; // its proxy is on the instance address (peer_tunnel.h local_ip)
+    }
+    // the same rewrite Socket::Connect makes (127.0.0.1:443 -> the redirect's server)
+    const auto dest = PeerV4(LocalRedirect::ConnectTarget(guest_dest));
+    if (!dest) {
+        return false; // a plain IPv6 destination: the instance address (IPv4) does not apply
+    }
+    return InstanceAddress::ShouldUseInstanceAddress(dest->ip, *own);
 }
 
 bool IsDirectLanActive() {
@@ -934,12 +1048,19 @@ std::pair<s32, Errno> Poll(std::vector<PollFD>& pollfds, s32 timeout) {
         .revents = 0,
     });
 
-    const int result =
+    int result =
         WSAPoll(host_pollfds.data(), static_cast<ULONG>(host_pollfds.size()), timeout);
     if (result == 0) {
-        ASSERT(std::all_of(host_pollfds.begin(), host_pollfds.end(),
-                           [](WSAPOLLFD fd) { return fd.revents == 0; }));
-        return {0, Errno::SUCCESS};
+        // Windows' WSAPoll can return 0 while still flagging a socket (seen after the emulator was
+        // halted by a debugger, track C E312). That used to be a fatal ASSERT; count the flagged
+        // guest sockets instead and report them like a normal poll result.
+        const auto flagged = std::count_if(host_pollfds.begin(), host_pollfds.begin() + num,
+                                           [](WSAPOLLFD fd) { return fd.revents != 0; });
+        if (flagged == 0) {
+            return {0, Errno::SUCCESS};
+        }
+        LOG_WARNING(Network, "WSAPoll returned 0 with {} flagged socket(s); reporting them", flagged);
+        result = static_cast<int>(flagged);
     }
 
     for (size_t i = 0; i < num; ++i) {
@@ -973,12 +1094,43 @@ Socket::~Socket() {
     if (fd == INVALID_SOCKET) {
         return;
     }
+    if (socket_type == Type::DGRAM) {
+        PeerRelay::NoteGuestClose(static_cast<u64>(fd));
+    }
     (void)closesocket(fd);
     fd = INVALID_SOCKET;
 }
 
+namespace {
+
+/// EDEN_NX2_DUSK_CONSOLE (SAME_HOUSE_DESIGN.md A.2): the console ticket, read once; empty when
+/// unset or not 32 hex characters. The ticket itself is never logged.
+const std::string& ConsoleTicket() {
+    static const std::string ticket = [] {
+        const char* value = std::getenv("EDEN_NX2_DUSK_CONSOLE");
+        if (value == nullptr || *value == '\0') {
+            return std::string{};
+        }
+        if (auto parsed = ConsolePreface::ParseTicket(value)) {
+            LOG_INFO(Network, "Console identity: server connections start with the console "
+                              "ticket preface (EDEN_NX2_DUSK_CONSOLE set)");
+            return *parsed;
+        }
+        LOG_ERROR(Network, "EDEN_NX2_DUSK_CONSOLE is not 32 hex characters: no console preface");
+        return std::string{};
+    }();
+    return ticket;
+}
+
+} // Anonymous namespace
+
 Socket::Socket(Socket&& rhs) noexcept {
     fd = std::exchange(rhs.fd, INVALID_SOCKET);
+    {
+        std::scoped_lock preface_lock{rhs.preface_mutex};
+        console_preface = std::move(rhs.console_preface);
+        console_preface_owed = rhs.console_preface_owed.exchange(false);
+    }
     socket_type = rhs.socket_type;
     socket_domain = rhs.socket_domain;
 #ifdef _WIN32
@@ -1102,6 +1254,15 @@ std::pair<SocketBase::AcceptResult, Errno> Socket::Accept() {
 }
 
 Errno Socket::Connect(SockAddrIn addr_in) {
+    if (socket_type == Type::DGRAM) {
+        if (PeerIsVirtual(addr_in)) { // EDEN_NX2_DUSK_PEER_RELAY: a UDP peer -> its proxy
+            if (!PeerMapOutgoing(addr_in)) {
+                return Errno::NETUNREACH;
+            }
+        } else {
+            PeerMapStun(addr_in); // the peer tunnel's STUN answerer (E829)
+        }
+    }
     // The guest's own address decides; the configured server it may then go to is the user's.
     if (!LocalRedirect::Allowed(addr_in)) {
         LOG_DEBUG(Network, "Host redirect: connection to {} refused (loopback only)",
@@ -1110,10 +1271,30 @@ Errno Socket::Connect(SockAddrIn addr_in) {
     }
     // The redirect's server stands in for TCP servers only.
     if (socket_type == Type::STREAM) {
+        const SockAddrIn guest_addr = addr_in;
         addr_in = LocalRedirect::ConnectTarget(addr_in);
+        // EDEN_NX2_DUSK_CONSOLE: the server learns which console this is (console_preface.h)
+        const bool redirected = SockAddrToString(addr_in) != SockAddrToString(guest_addr);
+        std::scoped_lock preface_lock{preface_mutex};
+        if (ConsolePreface::Applies(true, redirected, !ConsoleTicket().empty())) {
+            console_preface.Arm(ConsolePreface::Make(ConsoleTicket()));
+            console_preface_owed = true;
+        } else {
+            console_preface.Clear();
+            console_preface_owed = false;
+        }
     }
     const HostSockAddr host_addr_in = TranslateFromSockAddrIn(addr_in);
     if (connect(fd, host_addr_in.Get(), host_addr_in.len) != SOCKET_ERROR) {
+        if (socket_type == Type::DGRAM) {
+            u16 local_port = 0;
+            sockaddr_storage local_addr{};
+            socklen_t local_len = sizeof(local_addr);
+            if (getsockname(fd, reinterpret_cast<sockaddr*>(&local_addr), &local_len) != SOCKET_ERROR) {
+                local_port = TranslateToSockAddrIn(local_addr).portno;
+            }
+            PeerRelay::NoteGuestSocket(static_cast<u64>(fd), local_port);
+        }
 #ifdef _WIN32
         // As on the console, a connected UDP socket's receive fails once its peer's port is
         // unreachable.
@@ -1134,7 +1315,9 @@ std::pair<SockAddrIn, Errno> Socket::GetPeerName() {
         return {SockAddrIn{}, ForDomain(socket_domain, GetAndLogLastError())};
     }
 
-    return {TranslateToSockAddrIn(addr), Errno::SUCCESS};
+    SockAddrIn result = TranslateToSockAddrIn(addr);
+    PeerMapIncoming(result); // a peer's proxy -> the peer (EDEN_NX2_DUSK_PEER_RELAY)
+    return {result, Errno::SUCCESS};
 }
 
 std::pair<SockAddrIn, Errno> Socket::GetSockName() {
@@ -1144,12 +1327,42 @@ std::pair<SockAddrIn, Errno> Socket::GetSockName() {
         return {SockAddrIn{}, ForDomain(socket_domain, GetAndLogLastError())};
     }
 
-    return {TranslateToSockAddrIn(addr), Errno::SUCCESS};
+    SockAddrIn result = TranslateToSockAddrIn(addr);
+    if (socket_type == Type::DGRAM && result.portno != 0) {
+        PeerRelay::NoteGuestSocket(static_cast<u64>(fd), result.portno);
+    }
+    if (bound_to_peer_address && result.family == Domain::INET) {
+        // EDEN_NX2_DUSK_PEER_RELAY: bound to the own virtual address
+        if (const auto self = PeerRelay::SelfAddress()) {
+            result.ip = *self;
+        }
+    }
+    return {result, Errno::SUCCESS};
 }
 
 Errno Socket::Bind(SockAddrIn addr) {
+    // EDEN_NX2_DUSK_PEER_RELAY: a bind to the console's own virtual address (libwebrtc binds to the
+    // interface address) binds where 0.0.0.0 would; GetSockName then reports the virtual address.
+    bool to_peer_address = false;
+    if (const auto self = PeerRelay::SelfAddress();
+        self && addr.family == Domain::INET && addr.ip == *self) {
+        addr.ip = GetInstanceBindIPv4Address().value_or(IPv4Address{});
+        to_peer_address = true;
+    }
     const HostSockAddr addr_in = TranslateFromSockAddrIn(addr);
     if (bind(fd, addr_in.Get(), addr_in.len) != SOCKET_ERROR) {
+        bound_to_peer_address = to_peer_address;
+        if (socket_type == Type::DGRAM) {
+            u16 bound_port = addr.portno;
+            if (bound_port == 0) {
+                sockaddr_storage local_addr{};
+                socklen_t local_len = sizeof(local_addr);
+                if (getsockname(fd, reinterpret_cast<sockaddr*>(&local_addr), &local_len) != SOCKET_ERROR) {
+                    bound_port = TranslateToSockAddrIn(local_addr).portno;
+                }
+            }
+            PeerRelay::NoteGuestSocket(static_cast<u64>(fd), bound_port);
+        }
         return Errno::SUCCESS;
     }
 
@@ -1258,6 +1471,12 @@ std::pair<s32, Errno> Socket::Recv(int flags, std::span<u8> message) {
         if (result != SOCKET_ERROR) {
             return {static_cast<s32>(result), Errno::SUCCESS};
         }
+#ifdef _WIN32
+        // A datagram bigger than the buffer: the console returns it truncated, as a success.
+        if (WSAGetLastError() == WSAEMSGSIZE) {
+            return {static_cast<s32>(message.size()), Errno::SUCCESS};
+        }
+#endif
 
         return {-1, ForDomain(socket_domain, GetAndLogLastError())};
     });
@@ -1279,9 +1498,21 @@ std::pair<s32, Errno> Socket::RecvFrom(int flags, std::span<u8> message, SockAdd
         if (result != SOCKET_ERROR) {
             if (addr) {
                 *addr = TranslateToSockAddrIn(addr_in);
+                PeerMapIncoming(*addr); // a peer's proxy -> the peer
             }
             return {static_cast<s32>(result), Errno::SUCCESS};
         }
+#ifdef _WIN32
+        // A datagram bigger than the buffer: Windows fills it and fails with WSAEMSGSIZE, the
+        // console returns the truncated datagram as a successful read.
+        if (WSAGetLastError() == WSAEMSGSIZE) {
+            if (addr) {
+                *addr = TranslateToSockAddrIn(addr_in);
+                PeerMapIncoming(*addr); // a peer's proxy -> the peer
+            }
+            return {static_cast<s32>(message.size()), Errno::SUCCESS};
+        }
+#endif
 
         return {-1, ForDomain(socket_domain, GetAndLogLastError())};
     });
@@ -1333,14 +1564,49 @@ std::pair<s32, Errno> Socket::RecvMsg(int flags, std::span<u8> message, SockAddr
 #endif
         if (addr) {
             *addr = TranslateToSockAddrIn(addr_in);
+            PeerMapIncoming(*addr); // a peer's proxy -> the peer
         }
         return {received, Errno::SUCCESS};
     });
 }
 
+Errno Socket::FlushConsolePreface(int flags) {
+    std::scoped_lock preface_lock{preface_mutex};
+    Errno error = Errno::SUCCESS;
+    int native_flags = 0;
+#ifdef __unix__
+    native_flags |= MSG_NOSIGNAL;
+#endif
+    const bool done = console_preface.Flush([&](const char* data, size_t size) -> long {
+        const auto [sent, err] = Transfer(flags, [&](int host_flags) -> std::pair<s32, Errno> {
+            const auto result = send(fd, data, static_cast<int>(size), native_flags | host_flags);
+            if (result != SOCKET_ERROR) {
+                return {static_cast<s32>(result), Errno::SUCCESS};
+            }
+            return {-1, ForDomain(socket_domain, GetAndLogLastError(CallType::Send))};
+        });
+        if (err != Errno::SUCCESS || sent <= 0) {
+            error = err != Errno::SUCCESS ? err : Errno::AGAIN;
+            return -1;
+        }
+        return sent;
+    });
+    if (done) {
+        console_preface_owed = false;
+        LOG_DEBUG(Network, "Console identity: preface sent");
+        return Errno::SUCCESS;
+    }
+    return error;
+}
+
 std::pair<s32, Errno> Socket::Send(std::span<const u8> message, int flags) {
     ASSERT(message.size() < static_cast<size_t>((std::numeric_limits<int>::max)()));
     ASSERT((flags & ~FLAG_MSG_DONTWAIT) == 0);
+    if (console_preface_owed) { // EDEN_NX2_DUSK_CONSOLE: before the game's first bytes
+        if (const Errno err = FlushConsolePreface(flags); err != Errno::SUCCESS) {
+            return {-1, err};
+        }
+    }
 
     int native_flags = 0;
 #ifdef __unix__
@@ -1361,9 +1627,42 @@ std::pair<s32, Errno> Socket::SendTo(u32 flags, std::span<const u8> message,
                                      const SockAddrIn* addr) {
     ASSERT((flags & ~FLAG_MSG_DONTWAIT) == 0);
 
+    if (console_preface_owed && addr == nullptr) { // EDEN_NX2_DUSK_CONSOLE (see Send)
+        if (const Errno err = FlushConsolePreface(static_cast<int>(flags)); err != Errno::SUCCESS) {
+            return {-1, err};
+        }
+    }
+
     const sockaddr* to = nullptr;
     HostSockAddr host_addr_in{};
 
+    // EDEN_NX2_DUSK_PEER_RELAY: a peer in the virtual network -> its local proxy (peer_relay.h). Not
+    // linked yet: dropped, as a datagram lost on the way.
+    SockAddrIn peer_addr;
+    bool peer_mapped = false;
+    if (addr && PeerIsVirtual(*addr)) {
+        peer_addr = *addr;
+        if (!PeerMapOutgoing(peer_addr)) {
+            return {static_cast<s32>(message.size()), Errno::SUCCESS};
+        }
+        addr = &peer_addr;
+        peer_mapped = true;
+    } else if (addr) {
+        peer_addr = *addr;
+        if (PeerMapStun(peer_addr)) { // the peer tunnel's STUN answerer (E829)
+            addr = &peer_addr;
+            peer_mapped = true;
+        }
+    }
+    if (peer_mapped && socket_type == Type::DGRAM) {
+        u16 local_port = 0;
+        sockaddr_storage local_addr{};
+        socklen_t local_len = sizeof(local_addr);
+        if (getsockname(fd, reinterpret_cast<sockaddr*>(&local_addr), &local_len) != SOCKET_ERROR) {
+            local_port = TranslateToSockAddrIn(local_addr).portno;
+        }
+        PeerRelay::NoteGuestSocket(static_cast<u64>(fd), local_port);
+    }
     if (addr) {
         if (!LocalRedirect::Allowed(*addr)) {
             return {-1, ForDomain(socket_domain, Errno::NETUNREACH)};
@@ -1385,6 +1684,9 @@ std::pair<s32, Errno> Socket::SendTo(u32 flags, std::span<const u8> message,
 }
 
 Errno Socket::Close() {
+    if (fd != INVALID_SOCKET && socket_type == Type::DGRAM) {
+        PeerRelay::NoteGuestClose(static_cast<u64>(fd));
+    }
     [[maybe_unused]] const int result = closesocket(fd);
     if (result != 0) {
         LOG_WARNING(Network, "closesocket failed, socket may already be closed");

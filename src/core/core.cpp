@@ -15,6 +15,7 @@
 #include "audio_core/audio_core.h"
 #include "common/fs/fs.h"
 #include "common/literals.h"
+#include "common/log_redact.h"
 #include "common/logging.h"
 #include "common/memory_detect.h"
 #include "common/nx2_sampler.h"
@@ -177,9 +178,12 @@ void LogBootSummary(u64 program_id) {
         const std::string_view variable{*entry};
         if (variable.starts_with("EDEN_NX2_") || variable.starts_with("EDEN_DKB_")) {
             switches += switches.empty() ? "" : " ";
-            switches += variable;
+            // Keys, tokens, the console id and server / share addresses: the name only.
+            switches += Common::Log::RedactVariable(variable);
         }
     }
+    // Secret values set after the first log line (nx2_switches.txt) are masked from here on too.
+    Common::Log::RefreshRedactions();
     const bool dusk_scaled = program_id == 0x0400D1D02399A000ULL &&
                              v.resolution_info.up_scale > (1U << v.resolution_info.down_shift);
     LOG_INFO(Core,
@@ -1026,8 +1030,21 @@ bool System::GetNVDECActive() {
     return impl->GetNVDECActive();
 }
 
+// EDEN_NX2_GDB_PORT=<port> turns on the GDB stub without touching qt-config.ini (the Duskbloods
+// launcher rewrites use_gdbstub=false on every start). Unset = the setting decides, as before.
+static int EnvGdbPort() {
+    const char* value = std::getenv("EDEN_NX2_GDB_PORT");
+    if (value == nullptr || *value == 0) {
+        return 0;
+    }
+    const int port = std::atoi(value);
+    return port > 0 && port < 65536 ? port : 0;
+}
+
 void System::InitializeDebugger() {
-    impl->InitializeDebugger(*this, Settings::values.gdbstub_port.GetValue());
+    const int env_port = EnvGdbPort();
+    impl->InitializeDebugger(*this, env_port != 0 ? static_cast<u16>(env_port)
+                                                  : Settings::values.gdbstub_port.GetValue());
 }
 
 SystemResultStatus System::InitializeForGpuReplay(Frontend::EmuWindow& emu_window,
@@ -1345,7 +1362,7 @@ bool System::IsMulticore() const {
 }
 
 bool System::DebuggerEnabled() const {
-    return Settings::values.use_gdbstub.GetValue();
+    return Settings::values.use_gdbstub.GetValue() || EnvGdbPort() != 0;
 }
 
 Core::Debugger& System::GetDebugger() {

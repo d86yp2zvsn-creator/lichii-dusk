@@ -271,6 +271,9 @@ private:
     }
 
     void PauseEmulation() {
+        if (debug_process.GetPointerUnsafe() == nullptr) {
+            return; // the process is already gone (late client packet at shutdown)
+        }
         Kernel::KScopedLightLock ll{debug_process->GetListLock()};
         Kernel::KScopedSchedulerLock sl{system.Kernel()};
 
@@ -281,6 +284,9 @@ private:
     }
 
     void ResumeEmulation(Kernel::KThread* except = nullptr) {
+        if (debug_process.GetPointerUnsafe() == nullptr) {
+            return; // the process is already gone (late client packet at shutdown)
+        }
         Kernel::KScopedLightLock ll{debug_process->GetListLock()};
         Kernel::KScopedSchedulerLock sl{system.Kernel()};
 
@@ -297,6 +303,9 @@ private:
 
     void ResumeThreads(const std::vector<Kernel::KThread*>& threads,
                        Kernel::KThread* except = nullptr) {
+        if (debug_process.GetPointerUnsafe() == nullptr) {
+            return; // the process is already gone (late client packet at shutdown)
+        }
         Kernel::KScopedLightLock ll{debug_process->GetListLock()};
         Kernel::KScopedSchedulerLock sl{system.Kernel()};
 
@@ -318,6 +327,9 @@ private:
     }
 
     void UpdateActiveThread() {
+        if (debug_process.GetPointerUnsafe() == nullptr) {
+            return; // the process is already gone (late client packet at shutdown)
+        }
         Kernel::KScopedLightLock ll{debug_process->GetListLock()};
 
         auto& threads{ThreadList()};

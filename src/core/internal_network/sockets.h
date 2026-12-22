@@ -15,6 +15,7 @@
 #include <utility>
 
 #include "common/common_types.h"
+#include "core/internal_network/console_preface.h"
 #include "core/internal_network/network.h"
 
 // TODO: C++20 Replace std::vector usages with std::span
@@ -273,6 +274,17 @@ private:
 
     /// The mode SetNonBlock gave the socket.
     std::atomic_bool is_non_blocking{false};
+
+    /// EDEN_NX2_DUSK_PEER_RELAY: the guest bound the socket to the console's own virtual address
+    /// (peer_relay.h), so GetSockName reports that address.
+    std::atomic_bool bound_to_peer_address{false};
+    /// EDEN_NX2_DUSK_CONSOLE: the "DUSKC1 <ticket>\n" bytes still owed before the game's first
+    /// send on a redirected TCP connection (console_preface.h). Guarded by preface_mutex.
+    std::mutex preface_mutex;
+    ConsolePreface::Pending console_preface;
+    std::atomic_bool console_preface_owed{false};
+    /// Sends what console_preface still owes; SUCCESS when nothing is owed any more.
+    Errno FlushConsolePreface(int flags);
     /// The type Initialize gave the socket (Unspecified for an accepted one).
     Type socket_type = Type::Unspecified;
     /// The domain Initialize gave the socket, or the listening socket's for an accepted one.

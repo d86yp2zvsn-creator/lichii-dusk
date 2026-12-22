@@ -131,6 +131,17 @@ std::optional<IPv4Address> GetHostIPv4Address();
 std::optional<IPv4Address> GetRoomIPv4Address();
 
 /// While LAN play carries LDN, the guest keeps host sockets and its real address in a room too
+/// EDEN_NX2_BIND_IP=<ipv4>: the address this instance binds its sockets to and reports as its own,
+/// so a second instance can run on the same PC (ported from supasry's patch). nullopt when unset.
+std::optional<IPv4Address> GetInstanceBindIPv4Address();
+
+/// EDEN_NX2_BIND_IP: whether an unbound guest socket connecting / sending to guest_dest is bound to
+/// the instance address first. A loopback instance address (127.x) is used only for destinations
+/// that stay on this PC after the online redirect and the peer relay rewrite (instance_address.h);
+/// other destinations go out unbound. True for every destination when the address is not
+/// loopback; false when EDEN_NX2_BIND_IP is unset.
+bool UseInstanceAddressFor(const SockAddrIn& guest_dest);
+
 bool IsDirectLanActive();
 void SetDirectLanActive(bool active);
 

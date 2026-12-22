@@ -3,6 +3,7 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "common/guest_file_writes.h"
 #include "common/string_util.h"
 #include "core/file_sys/fssrv/fssrv_sf_path.h"
 #include "core/hle/service/cmif_serialization.h"
@@ -42,12 +43,14 @@ Result IFileSystem::CreateFile(const InLargeData<FileSys::Sf::Path, BufferAttr_H
                                s32 option, s64 size) {
     LOG_DEBUG(Service_FS, "called. file={}, option={:#x}, size={:#08x}", path->str, option, size);
 
+    Common::NoteGuestFileWrite();
     R_RETURN(backend->CreateFile(FileSys::Path(path->str), size));
 }
 
 Result IFileSystem::DeleteFile(const InLargeData<FileSys::Sf::Path, BufferAttr_HipcPointer> path) {
     LOG_DEBUG(Service_FS, "called. file={}", path->str);
 
+    Common::NoteGuestFileWrite();
     R_RETURN(backend->DeleteFile(FileSys::Path(path->str)));
 }
 
@@ -84,6 +87,7 @@ Result IFileSystem::RenameFile(
     const InLargeData<FileSys::Sf::Path, BufferAttr_HipcPointer> new_path) {
     LOG_DEBUG(Service_FS, "called. file '{}' to file '{}'", old_path->str, new_path->str);
 
+    Common::NoteGuestFileWrite();
     R_RETURN(backend->RenameFile(FileSys::Path(old_path->str), FileSys::Path(new_path->str)));
 }
 
@@ -134,6 +138,7 @@ Result IFileSystem::GetEntryType(
 }
 
 Result IFileSystem::Commit() {
+    Common::NoteGuestFileWrite();
     LOG_WARNING(Service_FS, "(STUBBED) called");
 
     R_SUCCEED();

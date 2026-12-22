@@ -12,14 +12,20 @@
 #undef VMA_IMPLEMENTATION
 #endif
 
+#include <algorithm>
 #include <QSysInfo>
 #include <boost/algorithm/string/split.hpp>
 #include "common/fs/path_util.h"
 #include "common/settings.h"
 #include "common/settings_enums.h"
+#include "common/guest_file_writes.h"
 #include "common/shutdown_progress.h"
 #include "frontend_common/settings_generator.h"
 #include "render/performance_overlay.h"
+#ifdef DUSK_THIN_CLIENT
+#include "render/dusk_chat_overlay.h"
+#include "render/dusk_voice_head.h"
+#endif
 #ifdef HAS_RESHADE
 #include "configuration/configure_post_processing.h"
 #include "video_core/post_processing/fx_preset.h"
@@ -361,6 +367,15 @@ constexpr int EmuThreadStopTimeoutMs = 10'000;
 // A teardown that keeps making progress (Common::ShutdownProgress) is waited for this long at
 // most before Lichii gives up on it and exits.
 constexpr qint64 MaxEmuThreadShutdownMs = 180'000;
+// A requested game exit is waited for at least this long before the emulation is force-stopped
+// (as Stop always did; Restart / load / program switch used to force-stop at once and cut a save
+// the game was writing between its body and its MD5)...
+constexpr qint64 ShutdownMinWaitMs = 1'000;
+// ...and up to this long while the game holds the exit lock or still writes files...
+constexpr qint64 ShutdownMaxWaitMs = 10'000;
+// ...where "still writes" = a guest file write in the last this many ms.
+constexpr s64 ShutdownWriteQuietMs = 500;
+constexpr int ShutdownWaitTickMs = 100;
 
 constexpr size_t CopyBufferSize = 1_MiB;
 
@@ -526,6 +541,11 @@ MainWindow::MainWindow(bool has_broken_vulkan)
 
     Common::Log::Filter filter;
     filter.ParseFilterString(Settings::values.log_filter.GetValue());
+#ifdef DUSK_LIGHT
+    // T21 light: warnings and errors only, whatever the player's settings say (a test channel replaces only the
+    // exe), plus Frontend info = the opt-in fps lines (DUSK_FPS_LOG) and a few start-up lines
+    filter.ParseFilterString("*:Warning Frontend:Info");
+#endif
     Common::Log::SetGlobalFilter(filter);
 
 #ifdef __unix__
@@ -2828,6 +2848,18 @@ bool MainWindow::OnShutdownBegin() {
         perf_overlay->deleteLater();
         perf_overlay = nullptr;
     }
+#ifdef DUSK_THIN_CLIENT
+    if (chat_overlay) {
+        chat_overlay->hide();
+        delete chat_overlay; // at once: the game window's key handler must not reach a dying overlay
+        chat_overlay = nullptr;
+    }
+    if (voice_head) {
+        voice_head->hide();
+        delete voice_head; // stops asking the emulation side for the camera
+        voice_head = nullptr;
+    }
+#endif
 
     QtCommon::system->SetShuttingDown(true);
     status_bar_update_timer.stop();
@@ -2841,17 +2873,12 @@ bool MainWindow::OnShutdownBegin() {
     connect(QtCommon::emu_thread.get(), &QThread::finished, this, &MainWindow::OnEmulationStopped);
     emit EmulationStopping();
 
-    int shutdown_time = 1000;
-
-    if (QtCommon::system->DebuggerEnabled()) {
-        shutdown_time = 0;
-    } else if (QtCommon::system->GetExitLocked()) {
-        shutdown_time = 5000;
-    }
-
+    // Without a debugger: at least ShutdownMinWaitMs, longer while the game holds the exit lock
+    // or writes files (GameExitStillPending). The game normally exits by itself meanwhile.
+    shutdown_wait_clock.start();
     shutdown_timer.setSingleShot(true);
-    shutdown_timer.start(shutdown_time);
-    connect(&shutdown_timer, &QTimer::timeout, this, &MainWindow::OnEmulationStopTimeExpired,
+    shutdown_timer.start(QtCommon::system->DebuggerEnabled() ? 0 : ShutdownWaitTickMs);
+    connect(&shutdown_timer, &QTimer::timeout, this, &MainWindow::OnShutdownWaitTick,
             Qt::UniqueConnection);
 
     // Disable everything to prevent anything from being triggered here
@@ -2901,6 +2928,63 @@ static void StartExitWatchdog() {
             }
         }).detach();
     });
+}
+
+bool MainWindow::GameExitStillPending() {
+    if (!QtCommon::emu_thread || !QtCommon::emu_thread->isRunning() ||
+        !shutdown_wait_clock.isValid() || QtCommon::system->DebuggerEnabled()) {
+        return false;
+    }
+    const qint64 elapsed = shutdown_wait_clock.elapsed();
+    if (elapsed < ShutdownMinWaitMs) {
+        return true;
+    }
+    if (elapsed >= ShutdownMaxWaitMs) {
+        return false;
+    }
+    return QtCommon::system->GetExitLocked() ||
+           Common::MsSinceGuestFileWrite() < ShutdownWriteQuietMs;
+}
+
+void MainWindow::OnShutdownWaitTick() {
+    if (GameExitStillPending()) {
+        shutdown_timer.start(ShutdownWaitTickMs);
+        return;
+    }
+    if (QtCommon::emu_thread && QtCommon::emu_thread->isRunning()) {
+        LOG_INFO(Frontend,
+                 "Game did not exit within {} ms (exit lock {}, last file write {} ms ago); "
+                 "forcing the stop",
+                 shutdown_wait_clock.elapsed(), QtCommon::system->GetExitLocked(),
+                 Common::MsSinceGuestFileWrite());
+    }
+    OnEmulationStopTimeExpired();
+}
+
+void MainWindow::WaitForGameExit() {
+    if (!GameExitStillPending()) {
+        return;
+    }
+    QEventLoop loop;
+    QTimer tick;
+    tick.setSingleShot(true);
+    connect(QtCommon::emu_thread.get(), &QThread::finished, &loop, &QEventLoop::quit);
+    connect(&tick, &QTimer::timeout, &loop, &QEventLoop::quit);
+    while (GameExitStillPending()) {
+        tick.start(ShutdownWaitTickMs);
+        // Paints and timers run (the window stays responsive); input is held back.
+        loop.exec(QEventLoop::ExcludeUserInputEvents);
+    }
+    if (QtCommon::emu_thread && QtCommon::emu_thread->isRunning()) {
+        LOG_INFO(Frontend,
+                 "Game did not exit within {} ms (exit lock {}, last file write {} ms ago); "
+                 "forcing the stop",
+                 shutdown_wait_clock.elapsed(), QtCommon::system->GetExitLocked(),
+                 Common::MsSinceGuestFileWrite());
+    } else {
+        LOG_INFO(Frontend, "Game exited by itself {} ms after the exit request",
+                 shutdown_wait_clock.elapsed());
+    }
 }
 
 void MainWindow::OnEmulationStopTimeExpired() {
@@ -3098,7 +3182,12 @@ void MainWindow::ShutdownGame() {
     }
     // TODO(crueter): make this common as well (frontend_common?)
     play_time_manager->Stop();
-    OnShutdownBegin();
+    if (OnShutdownBegin()) {
+        // Like Stop: give the game time to finish what it writes on exit (its save) before the
+        // forced stop. Restart used to force-stop at once and cut the save before its MD5.
+        shutdown_timer.stop();
+        WaitForGameExit();
+    }
     OnEmulationStopTimeExpired();
     shutdown_timer.stop();
     emu_terminate_timer.stop();
@@ -4012,6 +4101,10 @@ void MainWindow::OnLoadComplete() {
 
     connect(perf_overlay, &PerformanceOverlay::closed, perf_overlay,
             [this]() { ui->action_Show_Performance_Overlay->setChecked(false); });
+#ifdef DUSK_THIN_CLIENT
+    if (!chat_overlay) chat_overlay = new DuskChatOverlay(this, render_window);
+    if (!voice_head) voice_head = new DuskVoiceHeadOverlay(this, render_window); // voice icon over heads (ours)
+#endif
 }
 
 void MainWindow::OnExecuteProgram(std::size_t program_index) {
@@ -6019,6 +6112,87 @@ void MainWindow::UpdateStatusBar() {
                                   !upscaler_status_button->isVisible());
 
     emit statsUpdated(results, shader_notify);
+
+    // Dusk fps log for A/B runs (T21, off by default): DUSK_FPS_LOG=1 (or EDEN_NX2_DUSK_FPS_LOG=1, which
+    // nx2_switches.txt can also set) = one line every 10 s: game fps (status bar samples, average), the mean and
+    // the 99th-percentile present interval (1% low = 1000 / that), the worst interval and the emulation speed.
+    {
+        static const bool fps10_on = [] {
+            const char* a = std::getenv("DUSK_FPS_LOG");
+            const char* b = std::getenv("EDEN_NX2_DUSK_FPS_LOG");
+            return (a && a[0] == '1') || (b && b[0] == '1');
+        }();
+        static auto win_start = std::chrono::steady_clock::now();
+        static double fps_sum = 0.0, speed_sum = 0.0;
+        static int fps_n = 0;
+        static std::vector<float> ft;
+        if (fps10_on && QtCommon::system && QtCommon::system->IsPoweredOn()) {
+            std::vector<float> got = QtCommon::system->GetPerfStats().TakeDuskFrameTimes();
+            ft.insert(ft.end(), got.begin(), got.end());
+            if (results.average_game_fps > 0.0) {
+                fps_sum += results.average_game_fps;
+                speed_sum += results.emulation_speed;
+                ++fps_n;
+            }
+            const auto now = std::chrono::steady_clock::now();
+            if (now - win_start >= std::chrono::seconds(10)) {
+                if (!ft.empty() && fps_n > 0) {
+                    double sum = 0.0;
+                    for (const float v : ft) sum += v;
+                    std::vector<float> s = ft;
+                    const std::size_t i99 = std::min(s.size() - 1, (s.size() * 99) / 100);
+                    std::nth_element(s.begin(), s.begin() + i99, s.end());
+                    const float p99 = s[i99];
+                    const float worst = *std::max_element(ft.begin(), ft.end());
+                    const double mean = sum / ft.size();
+                    LOG_INFO(Frontend,
+                             "Dusk fps10: fps={:.1f} frame_ms_avg={:.2f} (= {:.1f} presents/s) 1%_low={:.1f} fps "
+                             "(p99 {:.2f} ms) worst_ms={:.1f} speed={:.0f}% frames={} window={:.1f} s",
+                             fps_sum / fps_n, mean, mean > 0 ? 1000.0 / mean : 0.0, p99 > 0 ? 1000.0 / p99 : 0.0,
+                             p99, worst, speed_sum / fps_n * 100.0, ft.size(),
+                             std::chrono::duration<double>(now - win_start).count());
+                }
+                win_start = now;
+                fps_sum = speed_sum = 0.0;
+                fps_n = 0;
+                ft.clear();
+            }
+        }
+    }
+    // Dusk (2026-11-20, owner: steady frame rate): one log line about every 5 s with the game FPS seen by the status
+    // bar (min / average / max of the samples), the worst frame time and the speed, so machine runs can compare
+    // builds and settings from the log. EDEN_NX2_DUSK_FPSLOG=0 turns it off; the T21 light build has it off
+    // unless EDEN_NX2_DUSK_FPSLOG=1.
+    {
+        static const bool fps_log_on = [] {
+            const char* v = std::getenv("EDEN_NX2_DUSK_FPSLOG");
+#ifdef DUSK_LIGHT
+            return v && v[0] == '1';
+#else
+            return !(v && v[0] == '0');
+#endif
+        }();
+        static auto fps_window_start = std::chrono::steady_clock::now();
+        static double fps_sum = 0.0, fps_min = 1e9, fps_max = 0.0, ft_max = 0.0, speed_sum = 0.0;
+        static int fps_n = 0;
+        if (fps_log_on && results.average_game_fps > 0.0) {
+            fps_sum += results.average_game_fps;
+            speed_sum += results.emulation_speed;
+            fps_min = std::min(fps_min, results.average_game_fps);
+            fps_max = std::max(fps_max, results.average_game_fps);
+            ft_max = std::max(ft_max, results.frametime);
+            ++fps_n;
+            const auto now = std::chrono::steady_clock::now();
+            if (now - fps_window_start >= std::chrono::seconds(5)) {
+                LOG_INFO(Frontend, "Dusk fps: avg={:.1f} min={:.1f} max={:.1f} worst_frame_ms={:.1f} speed={:.0f}% samples={}",
+                         fps_sum / fps_n, fps_min, fps_max, ft_max * 1000.0, speed_sum / fps_n * 100.0, fps_n);
+                fps_window_start = now;
+                fps_sum = speed_sum = ft_max = fps_max = 0.0;
+                fps_min = 1e9;
+                fps_n = 0;
+            }
+        }
+    }
 
     if (shaders_building > 0) {
         shader_building_label->setText(tr("Building: %n shader(s)", "", shaders_building));

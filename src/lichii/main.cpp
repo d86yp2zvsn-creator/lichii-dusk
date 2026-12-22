@@ -127,6 +127,15 @@ int main(int argc, char* argv[]) {
     // Before the switches are applied: it keeps the environment a restart starts from.
     Updater::PrepareLaunch();
 #endif
+#ifdef DUSK_LIGHT
+    // T21 light: the stutter trace stays off whatever nx2_switches.txt says (a test channel brings only the exe;
+    // the environment wins over the switch files)
+#ifdef _WIN32
+    _putenv_s("EDEN_NX2_STUTTER_TRACE", "0");
+#else
+    setenv("EDEN_NX2_STUTTER_TRACE", "0", 1);
+#endif
+#endif
     LoadNx2Switches(argv[0]);
 #if LICHII_ROOM
     bool launch_room = false;

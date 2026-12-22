@@ -87,6 +87,7 @@ add_library(
     intrusive_red_black_tree.h
     literals.h
     logging.cpp
+    log_redact.h
     logging.h
     lz4_compression.cpp
     lz4_compression.h
@@ -113,6 +114,7 @@ add_library(
     scm_rev.h
     scope_exit.h
     shutdown_progress.h
+    guest_file_writes.h
     spin_recursive_mutex.h
     scratch_buffer.h
     settings.cpp

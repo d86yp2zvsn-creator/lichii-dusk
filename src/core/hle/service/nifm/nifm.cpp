@@ -17,6 +17,7 @@
 #include "core/internal_network/emu_net_state.h"
 #include "core/internal_network/network.h"
 #include "core/internal_network/network_interface.h"
+#include "core/internal_network/peer_relay.h"
 #include "core/internal_network/wifi_scanner.h"
 #include "network/network.h"
 
@@ -930,6 +931,12 @@ void IGeneralService::GetCurrentIpAddress(HLERequestContext& ctx) {
     if (const auto room_ip = Network::GetRoomIPv4Address()) {
         ipv4 = room_ip;
     }
+    if (const auto own = Network::GetInstanceBindIPv4Address()) {
+        ipv4 = own; // EDEN_NX2_BIND_IP: a second instance on this PC offers its own address
+    }
+    if (const auto own = Network::PeerRelay::SelfAddress()) {
+        ipv4 = own; // EDEN_NX2_DUSK_PEER_RELAY: the console's virtual address
+    }
 
     IPC::ResponseBuilder rb{ctx, 3};
     rb.Push(ResultSuccess);
@@ -979,6 +986,12 @@ void IGeneralService::GetCurrentIpConfigInfo(HLERequestContext& ctx) {
         info.dns.is_automatic = true;
         info.dns.primary_dns = {1, 1, 1, 1};
         info.dns.secondary_dns = {8, 8, 8, 8};
+    }
+    if (const auto own = Network::GetInstanceBindIPv4Address()) {
+        info.ip.ip_address = *own; // EDEN_NX2_BIND_IP
+    }
+    if (const auto own = Network::PeerRelay::SelfAddress()) {
+        info.ip.ip_address = *own; // EDEN_NX2_DUSK_PEER_RELAY
     }
 
     IPC::ResponseBuilder rb{ctx, 2 + (sizeof(IpConfigInfo) + 3) / sizeof(u32)};

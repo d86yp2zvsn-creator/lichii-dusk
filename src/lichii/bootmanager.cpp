@@ -64,6 +64,9 @@
 #include "video_core/renderer_base.h"
 #include "lichii/bootmanager.h"
 #include "lichii/main_window.h"
+#ifdef DUSK_THIN_CLIENT
+#include "lichii/render/dusk_chat_overlay.h"
+#endif
 
 #include "qt_common/render/context.h"
 #include "qt_common/render/emu_thread.h"
@@ -429,6 +432,20 @@ int GRenderWindow::QtModifierToSwitchModifier(Qt::KeyboardModifiers qt_modifiers
 }
 
 void GRenderWindow::keyPressEvent(QKeyEvent* event) {
+#ifdef DUSK_THIN_CLIENT
+    // text chat (TEXT_CHAT_PLAN): the open key, and every key while the box is open, are the chat's - never the
+    // game's. On opening, the game's held keys are let go (the character stops instead of running on).
+    if (auto* chat = DuskChatOverlay::Instance()) {
+        const auto used = chat->HandleKey(event);
+        if (used == DuskChatOverlay::Key::Opened) {
+            input_subsystem->GetKeyboard()->ReleaseAllKeys();
+        }
+        if (used != DuskChatOverlay::Key::Pass) {
+            event->accept();
+            return;
+        }
+    }
+#endif
     /**
      * This feature can be enhanced with the following functions, but they do not provide
      * cross-platform behavior.
@@ -711,6 +728,19 @@ bool GRenderWindow::event(QEvent* event) {
         TouchEndEvent();
         return true;
     }
+#ifdef DUSK_THIN_CLIENT
+    // text chat: QWidget::event turns Tab / Shift+Tab into focus traversal (focusNextPrevChild) BEFORE
+    // keyPressEvent, which moved the focus off the game window instead of switching the chat channel (owner,
+    // v430 "tab doesn't cycle"). While the chat box is open, Tab / Shift+Tab go to the chat.
+    if (event->type() == QEvent::KeyPress) {
+        auto* key = static_cast<QKeyEvent*>(event);
+        auto* chat = DuskChatOverlay::Instance();
+        if ((key->key() == Qt::Key_Tab || key->key() == Qt::Key_Backtab) && chat && chat->IsOpen()) {
+            keyPressEvent(key);
+            return true;
+        }
+    }
+#endif
 
     return QWidget::event(event);
 }

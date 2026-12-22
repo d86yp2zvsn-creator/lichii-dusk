@@ -3,6 +3,7 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "common/guest_file_writes.h"
 #include "core/file_sys/errors.h"
 #include "core/hle/service/cmif_serialization.h"
 #include "core/hle/service/filesystem/fsp/fs_i_file.h"
@@ -45,18 +46,21 @@ Result IFile::Write(
     LOG_DEBUG(Service_FS, "called, option={}, offset={:#x}, length={}", option.value, offset,
               size);
 
+    Common::NoteGuestFileWrite();
     R_RETURN(backend->Write(offset, buffer.data(), size, option));
 }
 
 Result IFile::Flush() {
     LOG_DEBUG(Service_FS, "called");
 
+    Common::NoteGuestFileWrite();
     R_RETURN(backend->Flush());
 }
 
 Result IFile::SetSize(s64 size) {
     LOG_DEBUG(Service_FS, "called, size={}", size);
 
+    Common::NoteGuestFileWrite();
     R_RETURN(backend->SetSize(size));
 }
 

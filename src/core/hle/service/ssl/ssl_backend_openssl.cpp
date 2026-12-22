@@ -3,7 +3,11 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <mutex>
+#include <span>
+#include <string>
+#include <string_view>
 #include <vector>
 
 #include <openssl/bio.h>
@@ -160,6 +164,51 @@ X509_STORE* TestCaStore(const std::vector<u8>& der_data) {
     return store;
 }
 
+// The host redirect (Dusk thin client, local_redirect.h): the guest's own ALPN list goes to the
+// redirected names, as it would to Nintendo's servers (NPLN is gRPC, which needs h2). The list is
+// taken as given when it is length-prefixed, else as names split at ',' or NUL; only h2 and
+// http/1.1 are offered, as for Nextendo's NPLN hosts.
+std::vector<u8> RedirectAlpn(std::string_view host, std::span<const u8> requested) {
+    std::vector<u8> wire;
+    if (host.empty() || !Network::LocalRedirect::Matches(host)) {
+        return wire;
+    }
+    std::vector<std::string> names;
+    size_t pos = 0;
+    while (pos < requested.size() && requested[pos] != 0 && pos + 1 + requested[pos] <= requested.size()) {
+        pos += 1 + requested[pos];
+    }
+    const bool prefixed = pos > 0 && std::all_of(requested.begin() + pos, requested.end(),
+                                                 [](u8 c) { return c == 0; });
+    if (prefixed) {
+        for (size_t i = 0; i < pos; i += 1 + requested[i]) {
+            names.emplace_back(reinterpret_cast<const char*>(requested.data() + i + 1), requested[i]);
+        }
+    } else {
+        std::string name;
+        for (const u8 c : requested) {
+            if (c == ',' || c == 0) {
+                if (!name.empty()) {
+                    names.push_back(std::move(name));
+                }
+                name.clear();
+            } else {
+                name.push_back(static_cast<char>(c));
+            }
+        }
+        if (!name.empty()) {
+            names.push_back(std::move(name));
+        }
+    }
+    for (const auto& name : names) {
+        if (name == "h2" || name == "http/1.1") {
+            wire.push_back(static_cast<u8>(name.size()));
+            wire.insert(wire.end(), name.begin(), name.end());
+        }
+    }
+    return wire;
+}
+
 } // namespace
 
 class SSLConnectionBackendOpenSSL final : public SSLConnectionBackend {
@@ -202,6 +251,15 @@ public:
         SSL_set_bio(ssl, bio, bio);
 
         return ResultSuccess;
+    }
+
+    std::vector<u8> GetAlpnSelected() override {
+        const unsigned char* data = nullptr;
+        unsigned int size = 0;
+        if (ssl != nullptr) {
+            SSL_get0_alpn_selected(ssl, &data, &size);
+        }
+        return data ? std::vector<u8>(data, data + size) : std::vector<u8>{};
     }
 
     void SetSocket(std::shared_ptr<Network::SocketBase> socket_in) override {
@@ -284,6 +342,11 @@ public:
             !wire.empty()) {
             LOG_INFO(Service_SSL, "Nextendo: offering the guest's ALPN to NPLN host {}", servername);
             SSL_set_alpn_protos(ssl, wire.data(), static_cast<unsigned>(wire.size()));
+        } else if (const auto redirect_wire = RedirectAlpn(servername ? servername : "", alpn);
+                   !redirect_wire.empty()) {
+            LOG_INFO(Service_SSL, "Host redirect: offering the guest's ALPN ({} bytes) to {}",
+                     redirect_wire.size(), servername);
+            SSL_set_alpn_protos(ssl, redirect_wire.data(), static_cast<unsigned>(redirect_wire.size()));
         }
 
         SSL_set_verify_result(ssl, X509_V_OK);

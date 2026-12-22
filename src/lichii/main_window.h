@@ -69,6 +69,8 @@ class QSlider;
 class QHBoxLayout;
 class WaitTreeWidget;
 class PerformanceOverlay;
+class DuskChatOverlay;
+class DuskVoiceHeadOverlay;
 #ifdef HAS_RESHADE
 class ConfigurePostProcessing;
 #endif
@@ -300,6 +302,9 @@ private:
                   StartGameType with_config = StartGameType::Normal);
     void BootGameFromList(const QString& filename, StartGameType with_config);
     void ShutdownGame();
+    /// After OnShutdownBegin: runs the event loop until the game has exited by itself or
+    /// GameExitStillPending() says to stop waiting (restart / load / program switch paths).
+    void WaitForGameExit();
     void ExitIfEmulationThreadStuck();
 
     void SetDiscordEnabled(bool state);
@@ -470,6 +475,12 @@ private slots:
     void OnShutdownBeginDialog();
     void OnEmulationStopped();
     void OnEmulationStopTimeExpired();
+    /// shutdown_timer tick: forces the stop only once GameExitStillPending() is false.
+    void OnShutdownWaitTick();
+    /// True while a requested game exit should still be waited for before a forced stop: the
+    /// first second, then up to ShutdownMaxWaitMs while the game holds the exit lock or wrote a
+    /// file in the last ShutdownWriteQuietMs (a save cut before its checksum is lost).
+    bool GameExitStillPending();
     void OnEmulationStopTimeout();
     /// True while the emulation thread's teardown still makes progress (Common::ShutdownProgress
     /// moved since the last call), for at most MaxEmuThreadShutdownMs after it was asked to stop.
@@ -582,6 +593,7 @@ private:
     GameList* game_list = nullptr;
     LoadingScreen* loading_screen = nullptr;
     QTimer shutdown_timer;
+    QElapsedTimer shutdown_wait_clock;
     QTimer emu_terminate_timer;
     QElapsedTimer emu_force_stop_clock;
     u64 shutdown_progress_seen{};
@@ -601,6 +613,10 @@ private:
     OverlayDialog* shutdown_dialog{};
     BugReportDialog* bug_report_dialog{};
     PerformanceOverlay* perf_overlay = nullptr;
+#ifdef DUSK_THIN_CLIENT
+    DuskChatOverlay* chat_overlay = nullptr; // text chat (TEXT_CHAT_PLAN)
+    DuskVoiceHeadOverlay* voice_head = nullptr; // voice icon over the speaker's head (ours, not retail)
+#endif
 #ifdef HAS_RESHADE
     ConfigurePostProcessing* post_processing_dialog = nullptr;
 #endif

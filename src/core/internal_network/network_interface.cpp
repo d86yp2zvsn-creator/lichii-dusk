@@ -5,6 +5,8 @@
 #include <fstream>
 #include <sstream>
 #include <vector>
+#include <string_view>
+#include <string>
 #include <numeric>
 #include <ranges>
 
@@ -274,11 +276,90 @@ std::vector<Network::NetworkInterface> GetAvailableNetworkInterfaces() {
 
 #endif // _WIN32
 
+namespace {
+
+#ifdef _WIN32
+/// The friendly name of the adapter Windows sends internet traffic through (its route to a public
+/// address), or empty when there is none.
+std::string DefaultRouteAdapterName() {
+    DWORD index = 0;
+    const IPAddr probe = htonl((1u << 24) | (1u << 16) | (1u << 8) | 1u); // 1.1.1.1
+    if (GetBestInterface(probe, &index) != NO_ERROR) {
+        return {};
+    }
+    ULONG size = 0;
+    if (GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST |
+                                          GAA_FLAG_SKIP_DNS_SERVER,
+                             nullptr, nullptr, &size) != ERROR_BUFFER_OVERFLOW) {
+        return {};
+    }
+    std::vector<u8> buffer(size, 0);
+    auto* addrs = reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buffer.data());
+    if (GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST |
+                                          GAA_FLAG_SKIP_DNS_SERVER,
+                             nullptr, addrs, &size) != NO_ERROR) {
+        return {};
+    }
+    for (auto* a = addrs; a; a = a->Next) {
+        if (a->IfIndex == index) {
+            return Common::UTF16ToUTF8(std::wstring{a->FriendlyName});
+        }
+    }
+    return {};
+}
+#endif
+
+bool IsUsableAddress(const in_addr& ip) {
+    const auto* b = reinterpret_cast<const u8*>(&ip);
+    return !(b[0] == 0 || b[0] == 127 || (b[0] == 169 && b[1] == 254));
+}
+
+/// Dusk thin client: the interface used when the setting names none (a fresh install) or names
+/// one that is gone. A fresh V4 install with an empty network_interface stalled at "connecting"
+/// when the first adapter in the list was not the one with the internet route. Order: the adapter
+/// of the default route, then the first one with a gateway and a usable address, then the first.
+const Network::NetworkInterface& DefaultInterface(const std::vector<Network::NetworkInterface>& ifaces,
+                                                  std::string_view why) {
+    const Network::NetworkInterface* pick = nullptr;
+    const char* how = "first in the list";
+#ifdef _WIN32
+    if (const std::string route = DefaultRouteAdapterName(); !route.empty()) {
+        if (const auto it = std::ranges::find_if(ifaces, [&](const auto& i) { return i.name == route; });
+            it != ifaces.end()) {
+            pick = &*it;
+            how = "default route";
+        }
+    }
+#endif
+    if (pick == nullptr) {
+        const auto it = std::ranges::find_if(ifaces, [](const auto& i) {
+            return i.gateway.s_addr != 0 && IsUsableAddress(i.ip_address);
+        });
+        if (it != ifaces.end()) {
+            pick = &*it;
+            how = "first with a gateway";
+        }
+    }
+    if (pick == nullptr) {
+        pick = &ifaces[0];
+    }
+    static std::mutex logged_mutex;
+    static std::string logged;
+    std::scoped_lock lock{logged_mutex};
+    if (logged != pick->name) {
+        logged = pick->name;
+        LOG_INFO(Network, "Network interface {}: using \"{}\" ({})", why, pick->name, how);
+    }
+    return *pick;
+}
+
+} // Anonymous namespace
+
 std::optional<Network::NetworkInterface> GetSelectedNetworkInterface() {
     auto const& sel_if = Settings::values.network_interface.GetValue();
     if (auto const ifaces = Network::GetAvailableNetworkInterfaces(); ifaces.size() > 0) {
         if (sel_if.empty())
-            return ifaces[0];
+            return DefaultInterface(ifaces, "not set");
         if (auto const res = std::ranges::find_if(ifaces, [&sel_if](const auto& iface) {
             return iface.name == sel_if;
         }); res != ifaces.end())
@@ -289,7 +370,7 @@ std::optional<Network::NetworkInterface> GetSelectedNetworkInterface() {
             LOG_WARNING(Network, "Couldn't find interface \"{}\"", sel_if);
             print_error = false;
         }
-        return std::nullopt;
+        return DefaultInterface(ifaces, "not found");
     }
     LOG_WARNING(Network, "No interfaces");
     return std::nullopt;

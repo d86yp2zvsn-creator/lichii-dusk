@@ -256,6 +256,8 @@ if (ENABLE_OPENGL)
 endif()
 
 target_link_libraries(shader_recompiler PUBLIC common fmt::fmt sirit::sirit)
+# MSVC STL 14.51 + clang-cl: vectorized std::find static_asserts on 12-byte element types (StorageBufferAddr)
+target_compile_definitions(shader_recompiler PRIVATE _USE_STD_VECTOR_ALGORITHMS=0)
 
 if (MSVC)
     target_compile_options(shader_recompiler PRIVATE

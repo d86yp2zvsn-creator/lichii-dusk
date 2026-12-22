@@ -10,7 +10,11 @@
 #include <cstdlib>
 #include <deque>
 #include <mutex>
+#include <algorithm>
+#include <memory>
 #include <regex>
+#include <string_view>
+#include <vector>
 #include <thread>
 
 #if defined(__ANDROID__)
@@ -21,6 +25,7 @@
 #else
 #include <fcntl.h>
 #include <unistd.h>
+extern char** environ;
 #endif
 
 #include <boost/algorithm/string/replace.hpp>
@@ -34,6 +39,7 @@
 #include "common/polyfill_thread.h"
 #include "common/thread.h"
 
+#include "common/log_redact.h"
 #include "common/logging.h"
 #include "common/settings.h"
 #include "common/string_util.h"
@@ -569,6 +575,102 @@ bool IsLevelEnabled(Class log_class, Level log_level) {
     return logging_instance && logging_instance->filter.CheckMessage(log_class, log_level);
 }
 
+namespace {
+
+using Needles = std::vector<std::string>;
+
+/// Values (and address hosts) of the secret environment variables, longest first.
+std::atomic<std::shared_ptr<const Needles>>& RedactionNeedles() {
+    static std::atomic<std::shared_ptr<const Needles>> needles;
+    return needles;
+}
+
+std::shared_ptr<const Needles> CollectNeedles() {
+    auto result = std::make_shared<Needles>();
+#ifdef _WIN32
+    char** const environment = _environ;
+#else
+    char** const environment = environ;
+#endif
+    const auto add = [&](std::string_view value) {
+        if (value.size() >= 4) {
+            result->emplace_back(value);
+        }
+    };
+    for (char** entry = environment; entry && *entry; ++entry) {
+        const std::string_view variable{*entry};
+        const size_t equals = variable.find('=');
+        if (equals == std::string_view::npos) {
+            continue;
+        }
+        const std::string_view name = variable.substr(0, equals);
+        if (!(name.starts_with("EDEN_NX2_") || name.starts_with("EDEN_DKB_") ||
+              name.starts_with("DUSK_")) ||
+            !IsSecretVariable(name)) {
+            continue;
+        }
+        const std::string_view value = variable.substr(equals + 1);
+        add(value);
+        // The host of an address ("net://a.b.c.d:port/room", "a.b.c.d:port"), which other lines
+        // print on its own.
+        std::string_view host = value;
+        if (const size_t scheme = host.find("://"); scheme != std::string_view::npos) {
+            host.remove_prefix(scheme + 3);
+        }
+        host = host.substr(0, host.find_first_of(":/"));
+        if (host != value && !host.starts_with("127.") && host != "localhost") {
+            add(host);
+        }
+    }
+    std::sort(result->begin(), result->end(), [](const std::string& a, const std::string& b) {
+        return a.size() > b.size();
+    });
+    result->erase(std::unique(result->begin(), result->end()), result->end());
+    return result;
+}
+
+/// `message` with every secret value replaced by "<set>" into `out`; false (and `out` untouched)
+/// when it holds none.
+bool Redact(std::string_view message, std::string& out) {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        if (!RedactionNeedles().load()) {
+            RedactionNeedles().store(CollectNeedles());
+        }
+    });
+    const std::shared_ptr<const Needles> needles = RedactionNeedles().load();
+    if (!needles || needles->empty()) {
+        return false;
+    }
+    bool found = false;
+    for (const std::string& needle : *needles) {
+        // A view: `out` is replaced only after the loop below has read all of it.
+        const std::string_view current = found ? std::string_view{out} : message;
+        if (current.find(needle) == std::string_view::npos) {
+            continue;
+        }
+        std::string replaced;
+        replaced.reserve(current.size());
+        size_t at = 0;
+        for (size_t hit = current.find(needle); hit != std::string_view::npos;
+             hit = current.find(needle, at)) {
+            replaced.append(current.substr(at, hit - at));
+            replaced.append("<set>");
+            at = hit + needle.size();
+        }
+        replaced.append(current.substr(at));
+        out = std::move(replaced);
+        found = true;
+    }
+    return found;
+}
+
+} // namespace
+
+void RefreshRedactions() {
+    RedactionNeedles().store(CollectNeedles());
+}
+
 void FmtLogMessageImpl(Class log_class, Level log_level, const char* filename, unsigned int line_num, const char* function, fmt::string_view format, const fmt::format_args& args) {
     if (logging_instance && logging_instance->filter.CheckMessage(log_class, log_level)) {
         auto const flush = ::Settings::values.log_flush_line.GetValue();
@@ -588,12 +690,21 @@ void FmtLogMessageImpl(Class log_class, Level log_level, const char* filename, u
             buffer[(std::min)(result.size, sizeof(buffer) - 1)] = '\0';
             e.message = buffer;
             e.message_len = (std::min)(result.size, sizeof(buffer) - 1);
+            std::string redacted;
+            if (Redact(std::string_view{e.message, e.message_len}, redacted)) {
+                e.message = redacted.c_str();
+                e.message_len = redacted.size();
+            }
             logging_instance->ForEachBackend([=](Backend& backend) {
                 backend.Write(e);
                 if (flush) backend.Flush();
             });
         } else {
             std::string s = fmt::vformat(format, args);
+            std::string redacted;
+            if (Redact(s, redacted)) {
+                s = std::move(redacted);
+            }
             e.message = s.c_str();
             e.message_len = s.size();
             logging_instance->ForEachBackend([=](Backend& backend) {

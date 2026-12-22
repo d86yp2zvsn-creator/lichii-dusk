@@ -25,6 +25,13 @@ namespace Core::WindowTrace {
 class Session;
 }
 
+#ifdef DUSK_THIN_CLIENT
+namespace Core::DuskHost {
+class ThinSession; // the thin client (dusk_client.cpp; dusk_host.h)
+using Session = ThinSession;
+}
+#endif
+
 namespace Kernel {
 enum class DebugWatchpointType : u8;
 class KProcess;
@@ -93,6 +100,9 @@ public:
     Kernel::KThread* m_current_thread{};
     Kernel::KScheduler* m_current_scheduler{};
     std::shared_ptr<WindowTrace::Session> m_window_trace;
+#ifdef DUSK_THIN_CLIENT
+    std::shared_ptr<DuskHost::Session> m_dusk_host;
+#endif
     const bool m_debugger_enabled{};
     const bool m_check_memory_access{};
     const bool m_allow_ro_const_fold{};

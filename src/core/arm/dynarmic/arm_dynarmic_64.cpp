@@ -16,6 +16,9 @@
 #include "common/settings.h"
 #include "core/arm/dynarmic/arm_dynarmic.h"
 #include "core/arm/dynarmic/arm_dynarmic_64.h"
+#ifdef DUSK_THIN_CLIENT
+#include "core/arm/dynarmic/dusk_host.h"
+#endif
 #include "core/arm/dynarmic/dynarmic_exclusive_monitor.h"
 #include "core/arm/dynarmic/window_trace.h"
 #include "core/core_timing.h"
@@ -144,6 +147,16 @@ std::optional<u32> DynarmicCallbacks64::MemoryReadCode(u64 vaddr) {
         cached_code_generation = generation;
     }
     const u32 instruction = cached_code_page.inst[(vaddr & Core::Memory::LICHII_PAGEMASK) / sizeof(u32)];
+#ifdef DUSK_THIN_CLIENT
+    if (DuskHost::Enabled() && m_process->GetProgramId() == DuskHost::ProgramId) {
+        if (!m_dusk_host) {
+            m_dusk_host = DuskHost::Find(m_process);
+        }
+        if (m_dusk_host) {
+            return DuskHost::InstructionFor(*m_dusk_host, vaddr, instruction);
+        }
+    }
+#endif
     if (WindowTrace::Enabled() && m_process->GetProgramId() == WindowTrace::ProgramId) {
         if (!m_window_trace) {
             m_window_trace = WindowTrace::sessions.Find(m_process);
@@ -239,6 +252,13 @@ void DynarmicCallbacks64::InstructionCacheOperationRaised(Dynarmic::A64::Instruc
 }
 
 void DynarmicCallbacks64::ExceptionRaised(u64 pc, Dynarmic::A64::Exception exception) {
+#ifdef DUSK_THIN_CLIENT
+    if (m_dusk_host && exception == Dynarmic::A64::Exception::Breakpoint &&
+        (DuskHost::NoteGuestTicks(m_parent.m_system.CoreTiming().GetClockTicks()), true) &&
+        DuskHost::Handle(*m_dusk_host, pc, *m_parent.m_jit, m_memory)) {
+        return;
+    }
+#endif
     if (m_window_trace && exception == Dynarmic::A64::Exception::Breakpoint) {
         const auto point = WindowTrace::Identify(m_window_trace->base, pc, m_memory.Read32(pc));
         if (point != WindowTrace::Point::None) {

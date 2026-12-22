@@ -47,6 +47,10 @@ public:
     virtual int Pending() = 0;
     virtual Result SetRenegotiationMode(u32 mode) = 0;
     virtual Result GetRenegotiationMode(u32* mode) = 0;
+    /// The protocol the server selected by ALPN, empty if none.
+    virtual std::vector<u8> GetAlpnSelected() {
+        return {};
+    }
 };
 
 Result CreateSSLConnectionBackend(std::unique_ptr<SSLConnectionBackend>* out_backend);
